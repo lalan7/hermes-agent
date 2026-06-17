@@ -305,6 +305,26 @@ def _extract_retry_delay_seconds(message: str) -> Optional[float]:
     min_only_match = re.search(r"resets?\s+in\s+(\d+)\s*min\b", message, re.IGNORECASE)
     if min_only_match:
         return int(min_only_match.group(1)) * 60
+    # Absolute reset timestamp: "Your limit will reset at 2026-06-01 20:46:51"
+    abs_match = re.search(
+        r"reset(?:s?)\s+(?:at|in)\s+(\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2})\b",
+        message,
+        re.IGNORECASE,
+    )
+    if abs_match:
+        try:
+            ts_str = abs_match.group(1).strip().replace(" ", "T")
+            reset_dt = datetime.fromisoformat(ts_str)
+            # Assume local timezone for naive datetimes (providers like z.ai use server-local)
+            if reset_dt.tzinfo is None:
+                reset_dt = reset_dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+            reset_epoch = reset_dt.timestamp()
+            now_epoch = time.time()
+            delay = reset_epoch - now_epoch
+            if delay > 0:
+                return delay
+        except (ValueError, OverflowError):
+            pass
     return None
 
 
