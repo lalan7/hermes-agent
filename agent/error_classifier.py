@@ -131,6 +131,8 @@ _RATE_LIMIT_PATTERNS = [
     "throttlingexception",
     "too many concurrent requests",
     "servicequotaexceededexception",
+    # OpenRouter wraps missing 429s as "Provider returned error" (#46856)
+    "provider returned error",
 ]
 
 # Usage-limit patterns that need disambiguation (could be billing OR rate_limit)
