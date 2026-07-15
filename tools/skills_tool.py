@@ -672,6 +672,14 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     return skills
 
 
+def _find_skill_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """Find a single skill by name from all discovered skills."""
+    for skill in _find_all_skills():
+        if skill["name"] == name:
+            return skill
+    return None
+
+
 def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Keep every skill listing path ordered the same way."""
     return sorted(skills, key=lambda s: (s.get("category") or "", s["name"]))

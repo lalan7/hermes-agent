@@ -512,6 +512,37 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, enabled }),
     }),
+
+  // Skill content (Mes Skills)
+  inspectSkills: () => fetchJSON<SkillInspectEntry[]>("/api/skills/inspect"),
+  getSkillContent: (name: string) =>
+    fetchJSON<SkillContentResponse | SkillContentError>(
+      `/api/skills/${encodeURIComponent(name)}`,
+    ),
+  createSkill: (name: string, category: string, description: string) =>
+    fetchJSON<{ ok: boolean; path: string }>(
+      "/api/skills/create",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, category, description }),
+      },
+    ),
+  toggleSkillLocal: (name: string, enabled: boolean) =>
+    fetchJSON<{ ok: boolean; name: string; enabled: boolean }>(
+      `/api/skills/${encodeURIComponent(name)}/toggle`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      },
+    ),
+  deleteSkill: (name: string) =>
+    fetchJSON<{ ok: boolean; name: string }>(
+      `/api/skills/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
+
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
   toggleToolset: (name: string, enabled: boolean) =>
     fetchJSON<{ ok: boolean; name: string; enabled: boolean }>(
@@ -1656,6 +1687,43 @@ export interface SkillInfo {
   description: string;
   category: string;
   enabled: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Skill content (Mes Skills)                                        */
+/* ------------------------------------------------------------------ */
+
+export interface SkillInspectEntry {
+  name: string;
+  description: string;
+  category: string;
+  enabled: boolean;
+  origin: "local" | "hub" | "external";
+  file_path: string;
+  linked_files?: Record<string, string[]>;
+  tags?: string[];
+  related_skills?: string[];
+  user_created?: boolean;
+}
+
+export interface SkillContentResponse {
+  name: string;
+  description: string;
+  category: string;
+  content: string;
+  frontmatter: Record<string, unknown>;
+  linked_files?: Record<string, string[]>;
+  tags?: string[];
+  related_skills?: string[];
+  setup_needed?: boolean;
+  required_environment_variables?: unknown[];
+  missing_required_environment_variables?: string[];
+}
+
+export interface SkillContentError {
+  error: string;
+  hint?: string;
+  available_skills?: string[];
 }
 
 export interface ToolsetInfo {

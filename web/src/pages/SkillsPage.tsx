@@ -25,6 +25,11 @@ import {
   AlertTriangle,
   Sparkles,
   Loader2,
+  BookOpen,
+  Plus,
+  Trash2,
+  CheckCircle,
+  XCircle,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import type {
@@ -35,6 +40,7 @@ import type {
   SkillHubInstalledEntry,
   SkillHubPreview,
   SkillHubScan,
+  SkillInspectEntry,
 } from "@/lib/api";
 import { ToolsetConfigDrawer } from "@/components/ToolsetConfigDrawer";
 import { useToast } from "@nous-research/ui/hooks/use-toast";
@@ -125,10 +131,35 @@ export default function SkillsPage() {
   const [toolsets, setToolsets] = useState<ToolsetInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [view, setView] = useState<"skills" | "toolsets" | "hub">("skills");
+  const [view, setView] = useState<"skills" | "toolsets" | "hub" | "mes_skills">("skills");
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
   const [togglingSkills, setTogglingSkills] = useState<Set<string>>(new Set());
   const [configToolset, setConfigToolset] = useState<ToolsetInfo | null>(null);
+
+  /* ---- My Skills state ---- */
+  const [mesSkills, setMesSkills] = useState<SkillInspectEntry[]>([]);
+  const [mesSkillsLoading, setMesSkillsLoading] = useState(false);
+  const [mesSkillFilter, setMesSkillFilter] = useState<string>("local");
+  const [mesSkillSearch, setMesSkillSearch] = useState("");
+  const [selectedSkill, setSelectedSkill] = useState<SkillInspectEntry | null>(
+    null,
+  );
+  const [skillDetail, setSkillDetail] = useState<{
+    content: string;
+    linked_files: Record<string, string[]> | undefined;
+    frontmatter: Record<string, unknown>;
+    tags?: string[];
+    loading: boolean;
+    error?: string;
+  } | null>(null);
+
+  /* ---- Create skill dialog state ---- */
+  const [showCreateDialog, setShowCreateDialog] = useState(false);
+  const [createSkillName, setCreateSkillName] = useState("");
+  const [createSkillCategory, setCreateSkillCategory] = useState("");
+  const [createSkillDescription, setCreateSkillDescription] = useState("");
+  const [creatingSkill, setCreatingSkill] = useState(false);
+
   const { toast, showToast } = useToast();
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
@@ -167,6 +198,107 @@ export default function SkillsPage() {
       });
     }
   };
+
+  /* ---- My Skills: fetch & load detail ---- */
+  const fetchMesSkills = useCallback(async () => {
+    setMesSkillsLoading(true);
+    try {
+      const data = await api.inspectSkills();
+      setMesSkills(data);
+    } catch {
+      showToast("Failed to load skill details", "error");
+    } finally {
+      setMesSkillsLoading(false);
+    }
+  }, [showToast]);
+
+  const loadSkillContent = useCallback(
+    async (skill: SkillInspectEntry) => {
+      setSelectedSkill(skill);
+      setSkillDetail({ content: "", linked_files: undefined, frontmatter: {}, loading: true });
+      try {
+        const result = await api.getSkillContent(skill.name);
+        if ("error" in result) {
+          setSkillDetail({
+            content: "",
+            linked_files: undefined,
+            frontmatter: {},
+            loading: false,
+            error: result.error,
+          });
+        } else {
+          const tags =
+            Array.isArray(result.frontmatter.tags) ? result.frontmatter.tags as string[] : undefined;
+          setSkillDetail({
+            content: result.content,
+            linked_files: result.linked_files,
+            frontmatter: result.frontmatter,
+            tags,
+            loading: false,
+          });
+        }
+      } catch {
+        setSkillDetail({
+          content: "",
+          linked_files: undefined,
+          frontmatter: {},
+          loading: false,
+          error: "Failed to load skill content.",
+        });
+      }
+    },
+    [showToast],
+  );
+
+  /* ---- Create skill ---- */
+  const handleCreateSkill = useCallback(async () => {
+    const trimmedName = createSkillName.trim().replace(/[^a-z0-9_-]/gi, "");
+    if (!trimmedName) {
+      showToast("Please enter a valid skill name.", "error");
+      return;
+    }
+    setCreatingSkill(true);
+    try {
+      await api.createSkill(trimmedName, createSkillCategory.trim(), createSkillDescription.trim());
+      showToast(`Skill '${trimmedName}' created.`, "success");
+      setShowCreateDialog(false);
+      setCreateSkillName("");
+      setCreateSkillCategory("");
+      setCreateSkillDescription("");
+      fetchMesSkills();
+    } catch {
+      showToast(`Failed to create skill '${trimmedName}'.`, "error");
+    } finally {
+      setCreatingSkill(false);
+    }
+  }, [createSkillName, createSkillCategory, createSkillDescription, showToast, fetchMesSkills]);
+
+  /* ---- Toggle skill enabled/disabled ---- */
+  const handleToggleSkillEnabled = useCallback(async (skillName: string, currentEnabled: boolean) => {
+    const newName = skillName.replace(/[^a-z0-9_-]/gi, "");
+    try {
+      await api.toggleSkillLocal(newName, !currentEnabled);
+      // Optimistic update
+      setMesSkills((prev) =>
+        prev.map((s) => s.name === skillName ? { ...s, enabled: !currentEnabled } : s),
+      );
+      showToast(`${skillName} ${!currentEnabled ? "enabled" : "disabled"}`, "success");
+    } catch {
+      showToast(`Failed to toggle ${skillName}.`, "error");
+    }
+  }, [showToast]);
+
+  /* ---- Delete skill ---- */
+  const handleDeleteSkill = useCallback(async (skillName: string) => {
+    if (!confirm(`Delete skill '${skillName}'? This cannot be undone.`)) return;
+    try {
+      await api.deleteSkill(skillName);
+      setMesSkills((prev) => prev.filter((s) => s.name !== skillName));
+      showToast(`Skill '${skillName}' deleted.`, "success");
+    } catch {
+      showToast(`Failed to delete ${skillName}.`, "error");
+    }
+  }, [showToast]);
 
   /* ---- Refresh toolsets after a config change ---- */
   const refreshToolsets = async () => {
@@ -225,6 +357,39 @@ export default function SkillsPage() {
   }, [skills, t]);
 
   const enabledCount = skills.filter((s) => s.enabled).length;
+
+  /* ---- My Skills derived data ---- */
+  const myCreatedSkills = useMemo(
+    () => mesSkills.filter((s) => s.user_created).sort((a, b) => a.name.localeCompare(b.name)),
+    [mesSkills],
+  );
+
+  const hermesProvidedSkills = useMemo(
+    () => mesSkills.filter((s) => !s.user_created).sort((a, b) => a.name.localeCompare(b.name)),
+    [mesSkills],
+  );
+
+  const filteredMesSkills = useMemo(() => {
+    let result: typeof mesSkills;
+    if (mesSkillFilter === "my") {
+      result = myCreatedSkills;
+    } else if (mesSkillFilter === "hermes") {
+      result = hermesProvidedSkills;
+    } else {
+      result = [...mesSkills];
+    }
+    if (mesSkillSearch.trim()) {
+      const q = mesSkillSearch.toLowerCase();
+      result = result.filter(
+        (s) =>
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          (s.category ?? "").toLowerCase().includes(q) ||
+          (s.tags || []).some((t) => t.toLowerCase().includes(q)),
+      );
+    }
+    return result;
+  }, [mesSkills, myCreatedSkills, hermesProvidedSkills, mesSkillFilter, mesSkillSearch]);
 
   useLayoutEffect(() => {
     if (loading) {
@@ -328,6 +493,20 @@ export default function SkillsPage() {
                   active={view === "hub"}
                   onClick={() => {
                     setView("hub");
+                    setSearch("");
+                  }}
+                />
+                <PanelItem
+                  icon={BookOpen}
+                  label={`My Skills (${mesSkills.length})`}
+                  active={view === "mes_skills"}
+                  onClick={() => {
+                    if (view !== "mes_skills") {
+                      setView("mes_skills");
+                      if (mesSkills.length === 0) {
+                        fetchMesSkills();
+                      }
+                    }
                     setSearch("");
                   }}
                 />
@@ -539,7 +718,94 @@ export default function SkillsPage() {
                 </div>
               )}
             </>
+          ) : view === "hub" ? (
+            <HubBrowser showToast={showToast} />
+          ) : view === "mes_skills" ? (
+            /* ---- My Skills view ---- */
+            <Card className="rounded-none">
+              <CardHeader className="py-3 px-4">
+                <div className="flex items-center justify-between">
+                  <CardTitle className="text-sm flex items-center gap-2">
+                    <BookOpen className="h-4 w-4" />
+                    My Skills
+                  </CardTitle>
+                  <div className="flex items-center gap-2">
+                    <Badge tone="secondary" className="text-xs">
+                      {myCreatedSkills.length} created · {hermesProvidedSkills.length} provided
+                    </Badge>
+                    <Button
+                      size="xs"
+                      onClick={() => setShowCreateDialog(true)}
+                      className="text-xs rounded-none"
+                    >
+                      <Plus className="h-3 w-3 mr-1" />
+                      Create
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="px-4 pb-4">
+                {/* Search & filter bar */}
+                <div className="flex flex-col sm:flex-row gap-2 mb-3">
+                  <div className="relative flex-1">
+                    <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                    <input
+                      className="w-full h-8 rounded-none pl-8 pr-7 text-xs bg-background border border-border"
+                      placeholder="Filter skills..."
+                      value={mesSkillSearch}
+                      onChange={(e) => setMesSkillSearch(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex gap-1">
+                    {(["all", "my", "hermes"] as const).map((filter) => (
+                      <Button
+                        key={filter}
+                        ghost={mesSkillFilter !== filter}
+                        size="xs"
+                        onClick={() => setMesSkillFilter(filter)}
+                        className={cn(
+                          "text-xs rounded-none",
+                          mesSkillFilter === filter &&
+                            "bg-foreground/90 text-background hover:text-background",
+                        )}
+                      >
+                        {filter === "all"
+                          ? "All"
+                          : filter === "my"
+                            ? "My"
+                            : "Hermes"}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                {mesSkillsLoading ? (
+                  <div className="flex items-center justify-center py-12">
+                    <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                  </div>
+                ) : filteredMesSkills.length === 0 ? (
+                  <p className="text-sm text-muted-foreground text-center py-8">
+                    {mesSkills.length === 0
+                      ? "No skills found."
+                      : "No skills match your filter."}
+                  </p>
+                ) : (
+                  <div className="grid gap-1">
+                    {filteredMesSkills.map((skill) => (
+                      <MesSkillRow
+                        key={skill.name}
+                        skill={skill}
+                        onClick={() => loadSkillContent(skill)}
+                        onToggle={skill.user_created ? handleToggleSkillEnabled : undefined}
+                        onDelete={skill.user_created ? handleDeleteSkill : undefined}
+                      />
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
           ) : (
+            /* fallback */
             <HubBrowser showToast={showToast} />
           )}
         </div>
@@ -551,6 +817,178 @@ export default function SkillsPage() {
           onChanged={() => void refreshToolsets()}
         />
       )}
+
+      {/* ---- Skill Detail Modal ---- */}
+      {selectedSkill && (
+        <Dialog open={!!selectedSkill} onOpenChange={(open) => !open && setSelectedSkill(null)}>
+          <DialogContent className="max-w-3xl max-h-[80vh] flex flex-col">
+            <DialogHeader>
+              <div className="flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-muted-foreground" />
+                <DialogTitle className="text-base font-mono-ui">
+                  {selectedSkill.name}
+                </DialogTitle>
+              </div>
+              <DialogDescription className="text-xs">
+                {selectedSkill.description}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="flex-1 overflow-y-auto min-h-0">
+              {skillDetail?.loading ? (
+                <div className="flex items-center justify-center py-12">
+                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                </div>
+              ) : skillDetail?.error ? (
+                <div className="flex items-center gap-2 text-red-400 text-sm py-4">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>{skillDetail.error}</span>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Tags */}
+                  {skillDetail && skillDetail.tags && skillDetail.tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {skillDetail.tags.map((tag) => (
+                        <Badge key={tag} tone="secondary" className="text-xs">
+                          {tag}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Linked Files */}
+                  {skillDetail && skillDetail.linked_files && Object.keys(skillDetail.linked_files).length > 0 && (
+                    <div className="space-y-1">
+                      <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Linked Files</h4>
+                      <div className="border border-border rounded-none">
+                        {Object.entries(skillDetail.linked_files).map(([category, files]) => (
+                          <div key={category}>
+                            <div className="px-3 py-1.5 bg-muted/30 border-b border-border text-xs font-medium capitalize text-muted-foreground">
+                              {category} ({files.length})
+                            </div>
+                            {files.map((file) => (
+                              <div key={file} className="px-3 py-1 text-xs font-mono text-text-secondary hover:bg-muted/30">
+                                {file}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Content */}
+                  {skillDetail && skillDetail.content && (
+                    <div className="prose prose-sm prose-invert max-w-none">
+                      <pre className="text-xs whitespace-pre-wrap font-mono-ui text-text-secondary bg-muted/20 p-4 rounded-none border border-border overflow-y-auto max-h-[50vh]">
+                        {skillDetail.content}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-border">
+              <span className="text-xs text-muted-foreground">
+                {selectedSkill.origin === "local" ? "Local" : selectedSkill.origin} · {selectedSkill.category || "General"}
+              </span>
+              <Button size="sm" ghost onClick={() => setSelectedSkill(null)}>
+                Close
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* ---- Create Skill Dialog ---- */}
+      <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-base flex items-center gap-2">
+              <Plus className="h-4 w-4" />
+              Create New Skill
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Create a new local skill with a SKILL.md file.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            {/* Name */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                Name (required)
+              </label>
+              <Input
+                value={createSkillName}
+                onChange={(e) => setCreateSkillName(e.target.value)}
+                placeholder="my-awesome-skill"
+                disabled={creatingSkill}
+              />
+              <p className="text-[10px] text-muted-foreground">
+                Only letters, numbers, hyphens, and underscores.
+              </p>
+            </div>
+
+            {/* Category */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                Category
+              </label>
+              <Input
+                value={createSkillCategory}
+                onChange={(e) => setCreateSkillCategory(e.target.value)}
+                placeholder="e.g., security, data-science, devops"
+                disabled={creatingSkill}
+              />
+            </div>
+
+            {/* Description */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                Description
+              </label>
+              <Input
+                value={createSkillDescription}
+                onChange={(e) => setCreateSkillDescription(e.target.value)}
+                placeholder="What does this skill do?"
+                disabled={creatingSkill}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-border">
+            <span className="text-xs text-muted-foreground">
+              Creates: SKILL.md + frontmatter
+            </span>
+            <div className="flex gap-2">
+              <Button size="sm" ghost onClick={() => setShowCreateDialog(false)}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                onClick={handleCreateSkill}
+                disabled={creatingSkill || !createSkillName.trim()}
+              >
+                {creatingSkill ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                    Creating...
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3.5 w-3.5 mr-1" />
+                    Create
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       <PluginSlot name="skills:bottom" />
     </div>
   );
@@ -585,6 +1023,125 @@ function SkillRow({
           {skill.description || noDescriptionLabel}
         </p>
       </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Mes Skill Row — clickable skill card with origin badge             */
+/* ------------------------------------------------------------------ */
+
+function MesSkillRow({
+  skill,
+  onClick,
+  onToggle,
+  onDelete,
+}: {
+  skill: SkillInspectEntry;
+  onClick: () => void;
+  onToggle?: (name: string, enabled: boolean) => void;
+  onDelete?: (name: string) => void;
+}) {
+  const originBadge =
+    skill.origin === "local"
+      ? { tone: "success" as const, label: "Local" }
+      : skill.origin === "hub"
+        ? { tone: "secondary" as const, label: "Hub" }
+        : { tone: "outline" as const, label: skill.origin };
+
+  const isUserCreated = skill.user_created;
+
+  return (
+    <div className="group flex items-start gap-2 px-3 py-2 transition-colors hover:bg-muted/40 rounded-none">
+      {/* Left side — clickable area */}
+      <div
+        className="flex-1 min-w-0 cursor-pointer"
+        onClick={onClick}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onClick();
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        aria-label={`View skill: ${skill.name}`}
+      >
+        <div className="flex items-center gap-2 mb-0.5">
+          <BookOpen className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5" />
+          <span className="font-mono-ui text-sm text-foreground truncate">
+            {skill.name}
+          </span>
+          <Badge tone={originBadge.tone} className="text-xs shrink-0">
+            {originBadge.label}
+          </Badge>
+          {/* User-created badge */}
+          {isUserCreated && (
+            <Badge tone="secondary" className="text-xs shrink-0">My</Badge>
+          )}
+          {/* Enabled indicator (only for user-created skills) */}
+          {isUserCreated && (
+            <span className="shrink-0">
+              {skill.enabled
+                ? <CheckCircle className="h-3.5 w-3.5 text-emerald-400" />
+                : <XCircle className="h-3.5 w-3.5 text-text-tertiary" />
+              }
+            </span>
+          )}
+        </div>
+        <p className="text-xs text-muted-foreground leading-relaxed line-clamp-1">
+          {skill.description}
+        </p>
+        {skill.tags && skill.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1 mt-1">
+            {skill.tags.slice(0, 3).map((tag) => (
+              <span
+                key={tag}
+                className="text-[0.65rem] text-muted-foreground bg-muted/50 px-1.5 py-0.5 rounded"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Action buttons — visible on hover (only for user-created) */}
+      {isUserCreated && (
+        <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+          {/* Enable/Disable toggle */}
+          {onToggle && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggle(skill.name, skill.enabled);
+              }}
+              className="p-1 hover:bg-muted/60 rounded transition-colors"
+              title={skill.enabled ? "Disable" : "Enable"}
+              aria-label={skill.enabled ? "Disable skill" : "Enable skill"}
+            >
+              {skill.enabled
+                ? <CheckCircle className="h-3.5 w-3.5 text-emerald-400" />
+                : <XCircle className="h-3.5 w-3.5 text-text-tertiary" />
+              }
+            </button>
+          )}
+          {/* Delete button */}
+          {onDelete && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(skill.name);
+              }}
+              className="p-1 hover:bg-red-500/20 rounded transition-colors"
+              title="Delete skill"
+              aria-label="Delete skill"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-text-tertiary hover:text-red-400" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

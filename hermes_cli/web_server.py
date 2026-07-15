@@ -7738,6 +7738,495 @@ async def toggle_skill(body: SkillToggle):
     return {"ok": True, "name": body.name, "enabled": body.enabled}
 
 
+# ---------------------------------------------------------------------------
+# Skill content endpoints (dashboard — view local skill SKILL.md content)
+# ---------------------------------------------------------------------------
+
+class SkillInspectRequest(BaseModel):
+    """Request body for listing skills with enriched metadata."""
+    include_external: bool = True  # Whether to include hub/external skills
+
+
+class SkillInspectResult(BaseModel):
+    name: str
+    description: str
+    category: str | None = None
+    enabled: bool
+    origin: str  # "local" | "hub" | "external"
+    file_path: str  # relative path within skills directory
+    linked_files: dict | None = None  # references, templates, scripts, assets
+    tags: list[str] = []
+    related_skills: list[str] = []
+    setup_needed: bool = False
+    user_created: bool = False  # True if created by user via dashboard
+
+
+class SkillContentResult(BaseModel):
+    """Response shape for GET /api/skills/{name}."""
+    name: str
+    description: str
+    category: str
+    content: str  # full SKILL.md content
+    frontmatter: dict = {}
+    linked_files: dict | None = None  # references, templates, scripts, assets
+    tags: list[str] = []
+    related_skills: list[str] = []
+    setup_needed: bool = False
+    required_environment_variables: list[dict] = []
+    missing_required_environment_variables: list[str] = []
+
+
+@app.get("/api/skills/inspect")
+async def inspect_skills(req: SkillInspectRequest = None):
+    """List installed skills with enriched metadata (file paths, linked files).
+
+    Returns skill entries with enough info for the dashboard to render a
+    browsable list and navigate to full content via /api/skills/{name}.
+    """
+    from tools.skills_tool import (
+        _find_all_skills,
+        _find_skill_by_name,
+        _parse_frontmatter,
+        SKILLS_DIR,
+    )
+    from hermes_cli.skills_config import get_disabled_skills
+    from pathlib import Path
+
+    config = load_config()
+    disabled = get_disabled_skills(config)
+
+    # Get basic skill list
+    all_skills_meta = _find_all_skills(skip_disabled=True)
+
+    # Enrich with file paths and linked files
+    enriched = []
+    for meta in all_skills_meta:
+        name = meta["name"]
+        category = meta.get("category", "")
+
+        # Find the skill file to get path and linked files
+        skill_dir = None
+        skill_md = None
+        origin = "local"
+
+        # Try local skills dir first
+        if SKILLS_DIR.exists():
+            # Strategy: scan for SKILL.md with matching name
+            for skill_subdir in SKILLS_DIR.rglob("*/SKILL.md"):
+                if skill_subdir.parent.name == name or str(skill_subdir.relative_to(SKILLS_DIR)) == name:
+                    skill_dir = skill_subdir.parent
+                    skill_md = skill_subdir
+                    origin = "local"
+                    break
+
+            # Fallback: try name at top level
+            if not skill_md:
+                top_skill = SKILLS_DIR / name / "SKILL.md"
+                if top_skill.exists():
+                    skill_dir = top_skill.parent
+                    skill_md = top_skill
+                    origin = "local"
+
+        # Get linked files
+        linked_files = None
+        frontmatter = {}
+        tags = []
+        related_skills = []
+
+        if skill_md and skill_md.exists():
+            try:
+                content = skill_md.read_text(encoding="utf-8")[:4000]
+                frontmatter, _ = _parse_frontmatter(content)
+
+                # Get tags
+                metadata = frontmatter.get("metadata") or {}
+                hermes_meta = metadata.get("hermes", {}) or {}
+                tags = hermes_meta.get("tags", frontmatter.get("tags", []) or [])
+                if isinstance(tags, str):
+                    tags = [t.strip() for t in tags.split(",") if t.strip()]
+                related_skills = hermes_meta.get("related_skills", frontmatter.get("related_skills", []) or [])
+                if isinstance(related_skills, str):
+                    related_skills = [s.strip() for s in related_skills.split(",") if s.strip()]
+
+                # Scan for linked files
+                if skill_dir:
+                    refs = {}
+                    templates = {}
+                    scripts = {}
+                    assets = {}
+
+                    for d, files_dict in [("references", refs), ("templates", templates), ("scripts", scripts), ("assets", assets)]:
+                        dir_path = skill_dir / d
+                        if dir_path.exists():
+                            for f in dir_path.rglob("*"):
+                                if f.is_file() and f.name != "SKILL.md":
+                                    rel = str(f.relative_to(skill_dir))
+                                    files_dict[rel] = f.stat().st_size
+
+                    if any([refs, templates, scripts, assets]):
+                        linked_files = {
+                            "references": list(refs.keys()),
+                            "templates": list(templates.keys()),
+                            "scripts": list(scripts.keys()),
+                            "assets": list(assets.keys()),
+                        }
+                    # Clean up empty keys
+                    linked_files = {k: v for k, v in (linked_files or {}).items() if v}
+
+            except Exception:
+                pass
+
+        # Detect user-created skills from frontmatter
+        user_created = False
+        if skill_md and skill_md.exists():
+            try:
+                fm, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8")[:4000])
+                user_created = bool(fm.get("user_created", False))
+            except Exception:
+                pass
+
+        enriched.append(SkillInspectResult(
+            name=name,
+            description=meta["description"],
+            category=category,
+            enabled=name not in disabled,
+            origin=origin,
+            file_path=str(skill_md.relative_to(SKILLS_DIR)) if skill_md else "",
+            linked_files=linked_files if linked_files else None,
+            tags=tags,
+            related_skills=related_skills,
+            user_created=user_created,
+        ))
+
+    return [s.model_dump() for s in enriched]
+
+
+@app.get("/api/skills/{name}")
+async def get_skill_content(name: str):
+    """Get full content of an installed skill's SKILL.md file.
+
+    Returns the complete SKILL.md content along with frontmatter metadata
+    and linked file references. Security checks prevent path traversal.
+    """
+    from tools.skills_tool import (
+        _find_skill_by_name,
+        _parse_frontmatter,
+        _skill_lookup_path_error,
+        SKILLS_DIR,
+    )
+    from tools.path_security import has_traversal_component, validate_within_dir
+    from pathlib import Path
+
+    # Security: validate skill name doesn't contain traversal
+    if not isinstance(name, str):
+        return {"error": "Skill name must be a string."}
+
+    # Reject path traversal components
+    if has_traversal_component(name):
+        return {
+            "error": "Path traversal ('..') is not allowed.",
+            "hint": "Use a valid skill name without '..' components.",
+        }
+
+    # Reject absolute paths and Windows drive paths
+    from pathlib import PurePosixPath, PureWindowsPath
+    if PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute():
+        return {
+            "error": "Skill name must be a relative path within the skills directory.",
+        }
+    if PureWindowsPath(name).drive:
+        return {
+            "error": "Skill name must be a relative path within the skills directory.",
+        }
+
+    # Find the skill
+    skill_dir = None
+    skill_md = None
+
+    # Search local skills dir
+    if SKILLS_DIR.exists():
+        # Try direct path first
+        direct = SKILLS_DIR / name
+        if direct.is_dir() and (direct / "SKILL.md").exists():
+            skill_dir = direct
+            skill_md = direct / "SKILL.md"
+        else:
+            # Try as relative path
+            relative = SKILLS_DIR / name
+            if relative.is_file() and relative.name == "SKILL.md":
+                skill_md = relative
+                skill_dir = relative.parent
+            else:
+                # Search by directory name
+                for found in SKILLS_DIR.rglob("*/SKILL.md"):
+                    if found.parent.name == name:
+                        skill_md = found
+                        skill_dir = found.parent
+                        break
+
+    if not skill_md or not skill_md.exists():
+        # Return list of available skills
+        available = []
+        if SKILLS_DIR.exists():
+            for found in SKILLS_DIR.rglob("*/SKILL.md"):
+                if found.parent != SKILLS_DIR:
+                    try:
+                        rel = str(found.relative_to(SKILLS_DIR))
+                        available.append(rel)
+                    except ValueError:
+                        available.append(found.parent.name)
+        return {
+            "error": f"Skill '{name}' not found.",
+            "available_skills": available[:20],
+            "hint": "Use /api/skills/inspect to see all installed skills.",
+        }
+
+    # Security: resolve and verify path is within skills directory
+    try:
+        resolved = skill_md.resolve()
+        resolved.relative_to(SKILLS_DIR.resolve())
+    except (ValueError, OSError):
+        return {
+            "error": f"Skill '{name}' is outside the trusted skills directory.",
+        }
+
+    # Read file with size limit
+    max_size = 256 * 1024  # 256 KB
+    try:
+        file_size = skill_md.stat().st_size
+        if file_size > max_size:
+            return {
+                "error": f"Skill content too large ({file_size} bytes, max {max_size}).",
+                "hint": "Large skills may need to be split or summarized.",
+            }
+        content = skill_md.read_text(encoding="utf-8")
+    except PermissionError:
+        return {"error": f"Permission denied reading skill '{name}'."}
+    except UnicodeDecodeError:
+        return {"error": f"Skill '{name}' contains non-UTF-8 content."}
+    except Exception as e:
+        return {"error": f"Failed to read skill '{name}': {e}"}
+
+    # Parse frontmatter
+    frontmatter = {}
+    try:
+        frontmatter, _ = _parse_frontmatter(content)
+    except Exception:
+        pass
+
+    # Extract tags
+    metadata = frontmatter.get("metadata") or {}
+    hermes_meta = metadata.get("hermes", {}) or {}
+    tags = hermes_meta.get("tags", frontmatter.get("tags", []) or [])
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    related_skills = hermes_meta.get("related_skills", frontmatter.get("related_skills", []) or [])
+    if isinstance(related_skills, str):
+        related_skills = [s.strip() for s in related_skills.split(",") if s.strip()]
+
+    # Get linked files
+    linked_files = {}
+    if skill_dir:
+        for d, dname in [("references", "references"), ("templates", "templates"),
+                         ("scripts", "scripts"), ("assets", "assets")]:
+            dir_path = skill_dir / d
+            if dir_path.exists():
+                files = []
+                for f in dir_path.rglob("*"):
+                    if f.is_file() and f.name != "SKILL.md":
+                        rel = str(f.relative_to(skill_dir))
+                        files.append(rel)
+                if files:
+                    linked_files[dname] = files
+
+    # Remove empty categories
+    linked_files = {k: v for k, v in linked_files.items() if v} if linked_files else None
+
+    result = {
+        "name": frontmatter.get("name", skill_dir.name if skill_dir else name),
+        "description": frontmatter.get("description", ""),
+        "category": _get_category_from_path(skill_md) if skill_md else "",
+        "content": content,
+        "frontmatter": frontmatter,
+        "linked_files": linked_files,
+        "tags": tags,
+        "related_skills": related_skills,
+        "setup_needed": False,
+    }
+
+    return result
+
+
+@app.post("/api/skills/create")
+async def create_skill(body: dict):
+    """Create a new local skill by writing a SKILL.md file.
+    
+    Creates the skill directory and SKILL.md file with basic frontmatter.
+    Security: validates skill name, checks for path traversal, enforces size limits.
+    """
+    from tools.skills_tool import SKILLS_DIR
+    from tools.path_security import has_traversal_component
+    from pathlib import Path, PurePosixPath, PureWindowsPath
+    import re
+
+    # Extract fields
+    name = body.get("name", "").strip()
+    category = body.get("category", "").strip()
+    description = body.get("description", "").strip()
+
+    if not name:
+        return {"error": "Skill name is required.", "ok": False}
+
+    # Security: validate name doesn't contain traversal
+    if has_traversal_component(name):
+        return {"error": "Skill name contains invalid path components.", "ok": False}
+
+    # Reject absolute paths
+    p = PurePosixPath(name)
+    if p.is_absolute() or PureWindowsPath(name).is_absolute():
+        return {"error": "Skill name must be a valid identifier.", "ok": False}
+
+    # Clean name: only allow alphanumeric, hyphens, underscores
+    import re
+    clean_name = re.sub(r'[^a-z0-9_-]', '', name.lower())
+    if not clean_name:
+        return {"error": "Skill name must contain valid characters.", "ok": False}
+
+    # Ensure SKILLS_DIR exists
+    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Skill directory path
+    skill_dir = SKILLS_DIR / clean_name
+    if skill_dir.exists():
+        return {"error": f"Skill '{clean_name}' already exists.", "ok": False}
+
+    # Create directory
+    skill_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build frontmatter
+    frontmatter_lines = ["---"]
+    frontmatter_lines.append(f"name: {clean_name}")
+    if description:
+        frontmatter_lines.append(f'description: "{description}"')
+    if category:
+        frontmatter_lines.append(f"category: {category}")
+    frontmatter_lines.append("version: 1.0.0")
+    frontmatter_lines.append("user_created: true")
+    frontmatter_lines.append('enabled: true')
+    frontmatter_lines.append("---")
+
+    # Write SKILL.md
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("\n".join(frontmatter_lines) + "\n", encoding="utf-8")
+
+    return {"ok": True, "path": str(skill_md), "name": clean_name}
+
+
+@app.put("/api/skills/{name}/toggle")
+async def toggle_skill(name: str, body: dict):
+    """Toggle a local skill's enabled/disabled state.
+    
+    Modifies the frontmatter in SKILL.md to set/unset the enabled flag.
+    Only works for local skills (inside SKILLS_DIR).
+    """
+    from tools.skills_tool import SKILLS_DIR
+    from tools.path_security import has_traversal_component
+    from pathlib import Path, PurePosixPath, PureWindowsPath
+    import re
+
+    name = re.sub(r'[^a-z0-9_-]', '', name.lower())
+    if not name or has_traversal_component(name):
+        return {"error": "Invalid skill name.", "ok": False}
+
+    skill_dir = SKILLS_DIR / name
+    skill_md = skill_dir / "SKILL.md"
+    enabled = body.get("enabled", False)
+
+    if not skill_md.exists() or not skill_dir.is_dir():
+        return {"error": f"Skill '{name}' not found.", "ok": False}
+
+    content = skill_md.read_text(encoding="utf-8")
+    lines = content.split("\n")
+    in_frontmatter = False
+    updated = False
+    new_lines = []
+    for line in lines:
+        if line.strip() == "---":
+            in_frontmatter = not in_frontmatter
+            new_lines.append(line)
+        elif in_frontmatter and line.startswith("enabled:"):
+            new_lines.append(f"enabled: {'true' if enabled else 'false'}")
+            updated = True
+        else:
+            new_lines.append(line)
+
+    if not updated:
+        # Insert enabled flag at end of frontmatter
+        insert_idx = None
+        in_fm = False
+        for i, line in enumerate(lines):
+            if line.strip() == "---":
+                in_fm = not in_fm
+                if in_fm and i > 0:
+                    # Second --- found, insert before it
+                    insert_idx = i
+                    break
+        if insert_idx is None:
+            insert_idx = 1
+        new_lines = lines[:insert_idx] + [f"enabled: {'true' if enabled else 'false'}"] + lines[insert_idx:]
+
+    skill_md.write_text("\n".join(new_lines), encoding="utf-8")
+    return {"ok": True, "name": name, "enabled": enabled}
+
+
+@app.delete("/api/skills/{name}")
+async def delete_skill(name: str):
+    """Delete a local skill directory and its SKILL.md file.
+    
+    Security: validates path, checks traversal, only removes from SKILLS_DIR.
+    """
+    from tools.skills_tool import SKILLS_DIR
+    from tools.path_security import has_traversal_component
+    from pathlib import Path, PurePosixPath, PureWindowsPath
+    import shutil
+    import re
+
+    name = re.sub(r'[^a-z0-9_-]', '', name.lower())
+    if not name or has_traversal_component(name):
+        return {"error": "Invalid skill name.", "ok": False}
+
+    skill_dir = SKILLS_DIR / name
+    skill_md = skill_dir / "SKILL.md"
+
+    if not skill_dir.is_dir():
+        return {"error": f"Skill '{name}' not found.", "ok": False}
+
+    # Security: verify path resolution stays within SKILLS_DIR
+    try:
+        resolved = skill_dir.resolve()
+        resolved.relative_to(SKILLS_DIR.resolve())
+    except (ValueError, OSError):
+        return {"error": f"Skill '{name}' is outside the trusted skills directory.", "ok": False}
+
+    # Remove the directory
+    shutil.rmtree(skill_dir)
+    return {"ok": True, "name": name}
+
+
+def _get_category_from_path(path: Path, skills_dir: Path = None) -> str:
+    """Extract category from skill directory path."""
+    from tools.skills_tool import SKILLS_DIR as _default_skills_dir
+    if skills_dir is None:
+        skills_dir = _default_skills_dir
+    try:
+        parts = path.relative_to(skills_dir).parts
+        if len(parts) >= 2:
+            return parts[0]
+        return ""
+    except ValueError:
+        return ""
+
+
 @app.get("/api/tools/toolsets")
 async def get_toolsets():
     from hermes_cli.tools_config import (
