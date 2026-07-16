@@ -542,6 +542,15 @@ export const api = {
       `/api/skills/${encodeURIComponent(name)}`,
       { method: "DELETE" },
     ),
+  generateSkill: (description: string, category: string) =>
+    fetchJSON<{ name: string; frontmatter: string; content: string; full_content: string; generated: boolean }>(
+      "/api/skills/generate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ description, category }),
+      },
+    ),
 
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
   toggleToolset: (name: string, enabled: boolean) =>

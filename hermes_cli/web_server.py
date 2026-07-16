@@ -8122,6 +8122,182 @@ async def create_skill(body: dict):
     return {"ok": True, "path": str(skill_md), "name": clean_name}
 
 
+class SkillGenerateRequest(BaseModel):
+    description: str
+    category: str = ""
+
+
+class SkillGenerateResponse(BaseModel):
+    name: str
+    frontmatter: str
+    content: str
+    full_content: str
+    generated: bool  # true=LLM, false=fallback
+
+
+@app.post("/api/skills/generate", response_model=SkillGenerateResponse)
+async def generate_skill(body: SkillGenerateRequest):
+    """Generate a SKILL.md using the configured LLM (Ollama).
+    
+    Sends the description to Ollama with a system prompt that instructs
+    the model to produce a valid SKILL.md with frontmatter and body.
+    Falls back to a template-based generation if Ollama is unavailable.
+    """
+    import httpx
+    import re
+
+    description = body.description.strip()
+    category = body.category.strip()
+
+    if not description:
+        return {
+            "name": "",
+            "frontmatter": "",
+            "content": "",
+            "full_content": "",
+            "generated": False,
+        }
+
+    # Generate skill name from description
+    import hashlib
+    raw_name = re.sub(r'[^a-z0-9]+', '-', description.lower().strip())
+    raw_name = raw_name.strip('-')
+    if len(raw_name) > 40:
+        raw_name = raw_name[:40]
+    clean_name = re.sub(r'[^a-z0-9_-]', '', raw_name)
+    if not clean_name:
+        clean_name = "generated-skill"
+
+    system_prompt = """You are an expert Hermes Agent skill author following official Hermes documentation best practices.
+
+    Generate a complete, production-ready SKILL.md file. Follow ALL rules below — they are enforced by the Hermes validator.
+
+    ## FRONTMATTER RULES (MUST be exact)
+    1. File MUST start with `---` at byte 0 (no BOM, no blank lines before)
+    2. `name`: ≤64 chars, lowercase + hyphens only, descriptive and short
+    3. `description`: ≤1024 chars, MUST start with `"Use when "` — describe the TRIGGER CLASS, not a single task. Examples:
+       - ✅ "Use when the user asks to verify backup archives ran successfully"
+       - ❌ "This skill verifies backup archives"
+    4. `version`: semantic version like "1.0.0"
+    5. `tags`: 3-5 relevant tags as YAML list
+    6. Close frontmatter with `---` followed by a newline and non-empty body
+
+    ## BODY STRUCTURE (Follow this exact order)
+    1. **Overview** (1-2 paragraphs): What this skill does, why it exists, and crucially "Don't use for:" counter-triggers
+    2. **## Steps**: Numbered ordered list of exact, non-improvisable steps. Each step ends with a checkable completion criterion.
+    3. **## Inputs**: Commands, env vars, paths the skill needs
+    4. **## Failure Modes**: What can go wrong and how to handle it
+    5. **## Success Criteria**: The "green" state — what "done" looks like (use [ ] checkboxes)
+    6. **## Pitfalls**: Numbered list of common mistakes and fixes
+    7. **## Named Scenarios**: Concrete examples with command sequences
+
+    ## QUALITY PRINCIPLES (Apply to every line)
+    - **Behavior-Driven**: Every line must change agent behavior. If not, delete it.
+    - **Right Context Load**: Description is read every turn. Keep it focused on triggers. Put details in body.
+    - **Progressive Disclosure**: Always-needed steps in main body. Bulk references behind pointers.
+    - **Completion Criteria**: End every step with a checkable criterion. "every modified file accounted for" beats "summarize changes."
+    - **Co-locate Rules**: Definitions, caveats, examples near each other. Don't scatter ideas.
+    - **Compact Concepts**: Use known terms ("tight loop", "tracer bullet") over long explanations.
+    - **Single Source of Truth**: If it doesn't change agent behavior vs default, delete it.
+    - **No Generic Advice**: "Be careful", "use best practices" don't change behavior. Replace with checkable criteria.
+
+    ## PRACTICAL RULES
+    - Target file size: 8-15k chars. Split if >20k.
+    - One skill per file, single responsibility.
+    - Prefer exact commands over vague instructions.
+    - Include practical examples in steps.
+    - For category "{category}": use domain-appropriate conventions.
+    - Return ONLY the raw SKILL.md content — no markdown code fences, no backticks, no extra text. Start with `---` and end with the last line of content."""
+
+    system_prompt = system_prompt.format(category if category else "general")
+
+    # Try Ollama first
+    generated = False
+    full_content = ""
+    frontmatter = ""
+    body_content = ""
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "http://localhost:11435/api/generate",
+                json={
+                    "model": "qwen3.5:35b-a3b",
+                    "prompt": f"Create a skill: {description}",
+                    "system": system_prompt,
+                    "stream": False,
+                    "options": {"temperature": 0.7, "num_predict": 4096},
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                full_content = data.get("response", "")
+                generated = True
+    except Exception:
+        pass
+
+    if not full_content:
+        # Fallback: template-based generation (follows Hermes best practices)
+        generated = False
+        frontmatter = f"""---
+name: {clean_name}
+description: "Use when {description.lower()}"
+version: 1.0.0
+user_created: true
+enabled: true
+tags:
+  - generated
+  - template
+---
+
+## Overview
+This skill helps with: {description}
+
+Don't use for tasks outside this scope. If the request does not match the description above, do not use this skill.
+
+## Steps
+1. Analyze the user request to determine if it matches this skill purpose
+2. Apply the appropriate methodology for the domain
+3. Execute with completion criteria checked at each step
+
+## Inputs
+- User request describing what needs to be done
+
+## Failure Modes
+- Request does not match skill purpose: Do not use this skill
+- Insufficient context: Ask clarifying questions before proceeding
+
+## Success Criteria
+- [ ] Request matches skill purpose
+- [ ] Appropriate methodology applied
+- [ ] Results returned with clear, actionable output
+
+## Pitfalls
+1. Do not apply this skill to unrelated tasks
+2. Do not improvise steps: follow the numbered procedure
+3. Do not skip completion criteria checks
+"""
+        full_content = frontmatter
+        body_content = full_content.split("---\n")[-1] if "---\n" in full_content else full_content
+    else:
+        # Parse generated content into frontmatter and body
+        if full_content.startswith("---"):
+            parts = full_content.split("---", 2)
+            if len(parts) >= 3:
+                frontmatter = "---\n" + parts[1] + "---\n"
+                body_content = parts[2].strip()
+        else:
+            body_content = full_content
+
+    return {
+        "name": clean_name,
+        "frontmatter": frontmatter,
+        "content": body_content,
+        "full_content": full_content,
+        "generated": generated,
+    }
+
+
 @app.put("/api/skills/{name}/toggle")
 async def toggle_skill(name: str, body: dict):
     """Toggle a local skill's enabled/disabled state.

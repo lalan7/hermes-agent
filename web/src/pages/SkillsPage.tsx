@@ -160,6 +160,19 @@ export default function SkillsPage() {
   const [createSkillDescription, setCreateSkillDescription] = useState("");
   const [creatingSkill, setCreatingSkill] = useState(false);
 
+  /* ---- LLM Generate skill state ---- */
+  const [genMode, setGenMode] = useState<"manual" | "generate">("manual");
+  const [genDescription, setGenDescription] = useState("");
+  const [genResult, setGenResult] = useState<{
+    name: string;
+    frontmatter: string;
+    content: string;
+    full_content: string;
+    generated: boolean;
+  } | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [useGenerated, setUseGenerated] = useState(false);
+
   const { toast, showToast } = useToast();
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
@@ -252,26 +265,56 @@ export default function SkillsPage() {
 
   /* ---- Create skill ---- */
   const handleCreateSkill = useCallback(async () => {
-    const trimmedName = createSkillName.trim().replace(/[^a-z0-9_-]/gi, "");
+    const nameToUse = genMode === "generate" && genResult ? genResult.name : createSkillName;
+    const contentToUse = genMode === "generate" && genResult ? genResult.full_content : createSkillDescription;
+    const trimmedName = nameToUse.trim().replace(/[^a-z0-9_-]/gi, "");
     if (!trimmedName) {
       showToast("Please enter a valid skill name.", "error");
       return;
     }
     setCreatingSkill(true);
     try {
-      await api.createSkill(trimmedName, createSkillCategory.trim(), createSkillDescription.trim());
+      await api.createSkill(trimmedName, createSkillCategory.trim(), contentToUse);
       showToast(`Skill '${trimmedName}' created.`, "success");
       setShowCreateDialog(false);
       setCreateSkillName("");
       setCreateSkillCategory("");
       setCreateSkillDescription("");
+      setGenMode("manual");
+      setGenResult(null);
+      setGenDescription("");
+      setUseGenerated(false);
       fetchMesSkills();
     } catch {
       showToast(`Failed to create skill '${trimmedName}'.`, "error");
     } finally {
       setCreatingSkill(false);
     }
-  }, [createSkillName, createSkillCategory, createSkillDescription, showToast, fetchMesSkills]);
+  }, [createSkillName, createSkillCategory, createSkillDescription, genMode, genResult, showToast, fetchMesSkills]);
+
+  /* ---- LLM Generate skill ---- */
+  const handleGenerateSkill = useCallback(async () => {
+    if (!genDescription.trim()) {
+      showToast("Please enter a description for the skill.", "error");
+      return;
+    }
+    setGenerating(true);
+    setGenResult(null);
+    try {
+      const result = await api.generateSkill(genDescription.trim(), createSkillCategory.trim());
+      setGenResult(result);
+      setGenMode("generate");
+      if (result.name && !useGenerated) {
+        setCreateSkillName(result.name);
+        setCreateSkillDescription(result.content || result.full_content);
+        setUseGenerated(true);
+      }
+    } catch {
+      showToast("Failed to generate skill with LLM.", "error");
+    } finally {
+      setGenerating(false);
+    }
+  }, [genDescription, createSkillCategory, useGenerated, showToast]);
 
   /* ---- Toggle skill enabled/disabled ---- */
   const handleToggleSkillEnabled = useCallback(async (skillName: string, currentEnabled: boolean) => {
@@ -903,36 +946,135 @@ export default function SkillsPage() {
       )}
 
       {/* ---- Create Skill Dialog ---- */}
-      <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={showCreateDialog} onOpenChange={(open) => {
+        setShowCreateDialog(open);
+        if (!open) {
+          setGenMode("manual");
+          setGenResult(null);
+          setUseGenerated(false);
+        }
+      }}>
+        <DialogContent className="max-w-2xl max-h-[85vh] flex flex-col">
           <DialogHeader>
             <DialogTitle className="text-base flex items-center gap-2">
               <Plus className="h-4 w-4" />
               Create New Skill
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Create a new local skill with a SKILL.md file.
+              Create a skill manually or let the LLM generate it for you.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-2">
-            {/* Name */}
+          <div className="flex-1 overflow-y-auto space-y-4 py-2">
+            {/* Mode toggle */}
+            <div className="flex gap-1 p-1 bg-muted/30 rounded-none">
+              <button
+                onClick={() => setGenMode("manual")}
+                className={`flex-1 text-xs px-3 py-1.5 rounded-none transition-colors ${
+                  genMode === "manual"
+                    ? "bg-foreground text-background"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                ✏️ Manual
+              </button>
+              <button
+                onClick={() => setGenMode("generate")}
+                className={`flex-1 text-xs px-3 py-1.5 rounded-none transition-colors ${
+                  genMode === "generate"
+                    ? "bg-foreground text-background"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                🤖 Generate with LLM
+              </button>
+            </div>
+
+            {/* LLM Generation Mode */}
+            {genMode === "generate" && (
+              <>
+                {/* Description input */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    Describe the skill
+                  </label>
+                  <textarea
+                    className="w-full h-24 rounded-none px-3 py-2 text-xs bg-background border border-border resize-none font-mono-ui"
+                    placeholder="e.g., A skill that monitors disk usage and alerts when thresholds are exceeded"
+                    value={genDescription}
+                    onChange={(e) => setGenDescription(e.target.value)}
+                    disabled={generating}
+                  />
+                </div>
+
+                {/* Generate button */}
+                <Button
+                  size="sm"
+                  onClick={handleGenerateSkill}
+                  disabled={generating || !genDescription.trim()}
+                  className="w-full"
+                >
+                  {generating ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                      Generating...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5 mr-1" />
+                      Generate with LLM
+                    </>
+                  )}
+                </Button>
+
+                {/* Generated preview */}
+                {genResult && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                        Generated Content ({genResult.generated ? "LLM" : "Template"})
+                      </span>
+                      <Badge tone="secondary" className="text-xs">
+                        {genResult.generated ? "✨ LLM" : "📝 Template"}
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <h4 className="text-[10px] text-muted-foreground mb-1">Frontmatter</h4>
+                        <pre className="text-[10px] whitespace-pre-wrap font-mono-ui bg-muted/20 p-2 rounded-none border border-border max-h-32 overflow-y-auto">
+                          {genResult.frontmatter || "(none)"}
+                        </pre>
+                      </div>
+                      <div>
+                        <h4 className="text-[10px] text-muted-foreground mb-1">Body</h4>
+                        <pre className="text-[10px] whitespace-pre-wrap font-mono-ui bg-muted/20 p-2 rounded-none border border-border max-h-32 overflow-y-auto">
+                          {genResult.content || "(none)"}
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Manual Mode or both modes combined */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                Name (required)
+                Name {genMode === "generate" && genResult ? "(auto-filled, editable)" : "(required)"}
               </label>
               <Input
-                value={createSkillName}
-                onChange={(e) => setCreateSkillName(e.target.value)}
+                value={genMode === "generate" && genResult ? genResult.name : createSkillName}
+                onChange={(e) => {
+                  if (genMode === "generate") {
+                    setGenResult(prev => prev ? { ...prev, name: e.target.value } : null);
+                  }
+                  setCreateSkillName(e.target.value);
+                }}
                 placeholder="my-awesome-skill"
                 disabled={creatingSkill}
               />
-              <p className="text-[10px] text-muted-foreground">
-                Only letters, numbers, hyphens, and underscores.
-              </p>
             </div>
 
-            {/* Category */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                 Category
@@ -945,23 +1087,28 @@ export default function SkillsPage() {
               />
             </div>
 
-            {/* Description */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                Description
+                Content {genMode === "generate" && genResult ? "(generated, editable)" : "(required)"}
               </label>
-              <Input
-                value={createSkillDescription}
-                onChange={(e) => setCreateSkillDescription(e.target.value)}
-                placeholder="What does this skill do?"
+              <textarea
+                className="w-full h-32 rounded-none px-3 py-2 text-xs bg-background border border-border resize-y font-mono-ui"
+                placeholder="Skill description and instructions..."
+                value={genMode === "generate" && genResult ? genResult.full_content : createSkillDescription}
+                onChange={(e) => {
+                  if (genMode === "generate") {
+                    setGenResult(prev => prev ? { ...prev, full_content: e.target.value } : null);
+                  }
+                  setCreateSkillDescription(e.target.value);
+                }}
                 disabled={creatingSkill}
               />
             </div>
           </div>
 
-          <div className="flex items-center justify-between pt-2 border-t border-border">
+          <div className="flex items-center justify-between pt-2 border-t border-border shrink-0">
             <span className="text-xs text-muted-foreground">
-              Creates: SKILL.md + frontmatter
+              Creates: SKILL.md + frontmatter + user_created: true
             </span>
             <div className="flex gap-2">
               <Button size="sm" ghost onClick={() => setShowCreateDialog(false)}>
